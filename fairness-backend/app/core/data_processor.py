@@ -212,7 +212,7 @@ class DataProcessor:
                 unique_values = col_data.nunique()
                 total_values = len(col_data.dropna())
                 
-                if unique_values <= 10 or unique_values / total_values < 0.05:
+                if unique_values <= 10 or (unique_values < 50 and unique_values / total_values < 0.05):
                     feature_types[column] = "categorical"
                 elif unique_values == 2:
                     feature_types[column] = "binary"

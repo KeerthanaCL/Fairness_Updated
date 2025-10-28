@@ -278,6 +278,115 @@ export const APIService = {
       throw new APIError('Health check failed', error.status, error.response);
     }
   },
+  async getAvailableSensitiveAttributes() {
+    try {
+      console.log('Fetching available sensitive attributes...');
+      const response = await apiClient.get('/config/sensitive-attributes');
+      
+      if (!response || !response.attributes) {
+        console.warn('No attributes in response, using fallback');
+        return this._getFallbackAttributes();
+      }
+      
+      console.log('Successfully loaded attributes:', response.attributes);
+      return response;
+      
+    } catch (error) {
+      console.error('Failed to fetch sensitive attributes:', error);
+      // Return fallback attributes instead of failing
+      return this._getFallbackAttributes();
+    }
+  },
+
+  async getMitigationOptions() {
+    try {
+      console.log('Fetching mitigation options...');
+      const response = await apiClient.get('/config/mitigation-options');
+      
+      if (!response || !response.options) {
+        console.warn('No options in response, using fallback');
+        return this._getFallbackMitigationOptions();
+      }
+      
+      console.log('Successfully loaded mitigation options:', response.options);
+      return response;
+      
+    } catch (error) {
+      console.error('Failed to fetch mitigation options:', error);
+      // Return fallback options instead of failing
+      return this._getFallbackMitigationOptions();
+    }
+  },
+
+  _getFallbackAttributes() {
+    console.log('Using fallback sensitive attributes');
+    return {
+      attributes: [
+        {
+          name: 'gender',
+          label: 'Gender',
+          dataType: 'categorical',
+          description: 'Gender identity'
+        },
+        {
+          name: 'race',
+          label: 'Race/Ethnicity',
+          dataType: 'categorical',
+          description: 'Race or ethnic background'
+        },
+        {
+          name: 'age',
+          label: 'Age',
+          dataType: 'numerical',
+          description: 'Age in years'
+        },
+        {
+          name: 'age_group',
+          label: 'Age Group',
+          dataType: 'categorical',
+          description: 'Age categorized into groups'
+        },
+        {
+          name: 'disability',
+          label: 'Disability Status',
+          dataType: 'categorical',
+          description: 'Whether person has disability'
+        },
+        {
+          name: 'education',
+          label: 'Education Level',
+          dataType: 'categorical',
+          description: 'Level of education'
+        },
+      ]
+    };
+  },
+
+  _getFallbackMitigationOptions() {
+    console.log('Using fallback mitigation options');
+    return {
+      options: [
+        {
+          name: 'Reweighing',
+          label: 'Reweighing',
+          category: 'Preprocessing',
+          description: 'Adjusts instance weights to reduce bias'
+        },
+        {
+          name: 'Fairness Regularization',
+          label: 'Fairness Regularization',
+          category: 'In-processing',
+          description: 'Adds fairness penalty to training'
+        },
+        {
+          name: 'Threshold Optimization',
+          label: 'Threshold Optimization',
+          category: 'Post-processing',
+          description: 'Optimizes thresholds for fairness'
+        }
+      ]
+    };
+  }
 };
 
 // Development Mode Detection

@@ -35,6 +35,89 @@ class MitigationService:
     
     def __init__(self):
         self.fairness_calculator = FairnessMetricsCalculator()
+
+    def _calculate_minimum_samples(self, total_size: int, num_groups: int) -> int:
+        """
+        Calculate adaptive minimum samples needed per group based on dataset size
+        
+        Research-based thresholds:
+        - Very small (<100): 5 samples minimum
+        - Small (<500): 20 samples minimum  
+        - Medium (<2000): 50 samples minimum
+        - Large (>=2000): 100 samples minimum (gold standard)
+        """
+        if total_size < 100:
+            # Very small dataset - relax requirements drastically
+            min_samples = max(5, total_size // (num_groups * 2))
+            logger.warning(
+                f"Very small dataset ({total_size} samples). "
+                f"Using relaxed threshold: {min_samples} samples per group"
+            )
+            return min_samples
+        elif total_size < 500:
+            # Small dataset - use relaxed threshold
+            return max(20, total_size // (num_groups * 5))
+        elif total_size < 2000:
+            # Medium dataset - moderate threshold
+            return 50
+        else:
+            # Large dataset - use strict threshold
+            return 100
+        
+    def validate_dataset_size(self, df: pd.DataFrame, sensitive_attributes: List[str]) -> Dict[str, Any]:
+        """
+        Validate that dataset is large enough for reliable fairness analysis
+        Returns warnings and recommendations for user
+        """
+        validation_results = {
+            'is_sufficient': True,
+            'warnings': [],
+            'recommendations': []
+        }
+        
+        total_size = len(df)
+        
+        # Check overall size
+        if total_size < 100:
+            validation_results['is_sufficient'] = False
+            validation_results['warnings'].append(
+                f"Dataset is very small ({total_size} samples). "
+                "Fairness metrics may be unreliable."
+            )
+            validation_results['recommendations'].append(
+                "Minimum recommended: 500 samples for reliable fairness analysis."
+            )
+        elif total_size < 500:
+            validation_results['warnings'].append(
+                f"Dataset is relatively small ({total_size} samples). "
+                "Some mitigation strategies may have limited effectiveness."
+            )
+        
+        # Check group sizes
+        for attr in sensitive_attributes:
+            if attr in df.columns:
+                group_counts = df[attr].value_counts()
+                min_group_size = group_counts.min()
+                smallest_group = group_counts.idxmin()
+                
+                if min_group_size < 30:
+                    validation_results['warnings'].append(
+                        f"Attribute '{attr}' has groups with < 30 samples. "
+                        f"Smallest group ('{smallest_group}'): {min_group_size} samples."
+                    )
+                    validation_results['recommendations'].append(
+                        f"Consider combining similar groups in '{attr}' or collecting more data."
+                    )
+                
+                # Check for highly imbalanced groups
+                max_group_size = group_counts.max()
+                if max_group_size / min_group_size > 10:
+                    validation_results['warnings'].append(
+                        f"Attribute '{attr}' has highly imbalanced groups "
+                        f"(ratio: {max_group_size/min_group_size:.1f}:1)"
+                    )
+        
+        return validation_results
         
     def apply_mitigation_strategy(
         self, 
@@ -56,6 +139,23 @@ class MitigationService:
         logger.info(f"Applying real mitigation strategy: {strategy_name}")
         
         try:
+            # Validate dataset size before proceeding
+            validation = self.validate_dataset_size(test_df, sensitive_attributes)
+            
+            if not validation['is_sufficient']:
+                logger.error(
+                    f"Dataset too small for reliable mitigation. "
+                    f"Warnings: {validation['warnings']}"
+                )
+                # Still proceed but log warnings
+                for warning in validation['warnings']:
+                    logger.warning(warning)
+                for rec in validation['recommendations']:
+                    logger.info(f"Recommendation: {rec}")
+            elif validation['warnings']:
+                for warning in validation['warnings']:
+                    logger.warning(warning)
+                    
             # Calculate baseline (before) metrics
             before_results = self._calculate_baseline_metrics(
                 model, test_df, target_column, sensitive_attributes
@@ -1008,64 +1108,131 @@ class MitigationService:
             # Create modified datasets
             modified_train_df = train_df.copy()
             modified_test_df = test_df.copy()
-            
-            # Identify features highly correlated with sensitive attributes
-            features_to_modify = []
+
+            # Store original dtypes
+            original_train_dtypes = modified_train_df.dtypes.to_dict()
+            original_test_dtypes = modified_test_df.dtypes.to_dict()
             
             for attr in sensitive_attributes:
                 if attr in sensitive_mapping:
                     group_col = sensitive_mapping[attr]['use_for_groups']
                     
-                    if group_col in train_df.columns:
-                        # For categorical sensitive attributes, convert to numeric for correlation
-                        try:
-                            sensitive_numeric = train_df[group_col].astype('category').cat.codes
-                            
-                            for feature in model_features:
-                                if feature in train_df.columns and feature != target_column:
-                                    try:
-                                        # Calculate correlation
-                                        correlation = abs(train_df[feature].corr(sensitive_numeric))
-                                        if correlation > 0.6:  # High correlation threshold
-                                            features_to_modify.append((feature, attr, group_col))
-                                            logger.info(f"Feature {feature} highly correlated with {attr} (r={correlation:.3f})")
-                                    except Exception as corr_e:
-                                        logger.debug(f"Could not calculate correlation for {feature}: {corr_e}")
-                                        continue
-                        except Exception as cat_e:
-                            logger.warning(f"Could not convert {group_col} to numeric: {cat_e}")
-                            continue
-            
-            # Apply repair to identified features
-            repair_level = 0.8  # Repair 80% of disparate impact
-            
-            for feature, attr, group_col in features_to_modify:
-                if feature in modified_train_df.columns and group_col in modified_train_df.columns:
-                    try:
-                        # Get group means
-                        group_means = modified_train_df.groupby(group_col)[feature].mean()
-                        overall_mean = modified_train_df[feature].mean()
+                    if group_col in modified_train_df.columns:
+                        # Identify numeric features to adjust
+                        numeric_features = modified_train_df.select_dtypes(
+                            include=[np.number]
+                        ).columns.tolist()
                         
-                        # Adjust feature values towards overall mean
-                        for group in group_means.index:
-                            # Training data adjustment
-                            train_mask = modified_train_df[group_col] == group
-                            if train_mask.sum() > 0:
-                                current_values = modified_train_df.loc[train_mask, feature]
-                                adjustment = (overall_mean - group_means[group]) * repair_level
-                                modified_train_df.loc[train_mask, feature] = current_values + adjustment
+                        # Remove target, sensitive, and non-features
+                        features_to_adjust = [
+                            f for f in numeric_features 
+                            if f != target_column 
+                            and f != group_col 
+                            and f in model_features
+                        ]
+                        
+                        # Calculate group statistics
+                        groups = modified_train_df[group_col].unique()
+                        
+                        for feature in features_to_adjust:
+                            # Store original dtype for this feature
+                            original_dtype = original_train_dtypes[feature]
                             
-                            # Test data adjustment
+                            # Calculate correlation
+                            try:
+                                sensitive_numeric = modified_train_df[group_col].astype('category').cat.codes
+                                correlation = abs(modified_train_df[feature].corr(sensitive_numeric))
+                            except:
+                                continue
+                            
+                            # Calculate repair level based on correlation
+                            repair_level = min(1.0, correlation * 0.5)
+                            
+                            if repair_level < 0.01:
+                                continue
+                            
+                            # Calculate group means
+                            overall_mean = modified_train_df[feature].mean()
+                            
+                            for group in groups:
+                                train_mask = modified_train_df[group_col] == group
+                                
+                                if train_mask.sum() > 0:
+                                    current_values = modified_train_df.loc[train_mask, feature]
+                                    group_mean = current_values.mean()
+                                    
+                                    # Calculate adjustment
+                                    adjustment = repair_level * (overall_mean - group_mean)
+                                    
+                                    # Apply adjustment with EXPLICIT DTYPE PRESERVATION
+                                    adjusted_values = current_values + adjustment
+                                    
+                                    # FIX: Convert back to original dtype
+                                    if pd.api.types.is_bool_dtype(original_dtype):
+                                        # For boolean columns, round and convert
+                                        adjusted_values = (adjusted_values > 0.5).astype('bool')
+                                    elif pd.api.types.is_integer_dtype(original_dtype):
+                                        # For integer columns, round to nearest integer
+                                        adjusted_values = np.round(adjusted_values).astype(original_dtype)
+                                    elif pd.api.types.is_float_dtype(original_dtype):
+                                        # For float columns, just cast
+                                        adjusted_values = adjusted_values.astype(original_dtype)
+                                    else:
+                                        # For any other dtype, try to cast
+                                        try:
+                                            adjusted_values = adjusted_values.astype(original_dtype)
+                                        except:
+                                            logger.warning(f"Could not cast {feature} to {original_dtype}, keeping as-is")
+                                    
+                                    # Now assign with correct dtype
+                                    modified_train_df.loc[train_mask, feature] = adjusted_values
+                                    
+                                    logger.debug(
+                                        f"Adjusted feature {feature} for group {group}: "
+                                        f"repair_level={repair_level:.3f}, "
+                                        f"original_dtype={original_dtype}"
+                                    )
+                            
+                            # Apply same adjustments to test data
                             if group_col in modified_test_df.columns:
-                                test_mask = modified_test_df[group_col] == group
-                                if test_mask.sum() > 0:
-                                    test_current = modified_test_df.loc[test_mask, feature]
-                                    modified_test_df.loc[test_mask, feature] = test_current + adjustment
-                        
-                        logger.info(f"Applied disparate impact repair to feature {feature}")
-                    except Exception as repair_e:
-                        logger.warning(f"Could not repair feature {feature}: {repair_e}")
-                        continue
+                                test_overall_mean = modified_test_df[feature].mean()
+                                
+                                for group in groups:
+                                    test_mask = modified_test_df[group_col] == group
+                                    
+                                    if test_mask.sum() > 0:
+                                        test_current = modified_test_df.loc[test_mask, feature]
+                                        test_group_mean = test_current.mean()
+                                        adjustment = repair_level * (test_overall_mean - test_group_mean)
+                                        
+                                        # Apply adjustment with dtype preservation
+                                        adjusted_test_values = test_current + adjustment
+                                        
+                                        # FIX: Convert back to original dtype
+                                        test_original_dtype = original_test_dtypes[feature]
+                                        if pd.api.types.is_bool_dtype(test_original_dtype):
+                                            adjusted_test_values = (adjusted_test_values > 0.5).astype('bool')
+                                        elif pd.api.types.is_integer_dtype(test_original_dtype):
+                                            adjusted_test_values = np.round(adjusted_test_values).astype(test_original_dtype)
+                                        elif pd.api.types.is_float_dtype(test_original_dtype):
+                                            adjusted_test_values = adjusted_test_values.astype(test_original_dtype)
+                                        else:
+                                            try:
+                                                adjusted_test_values = adjusted_test_values.astype(test_original_dtype)
+                                            except:
+                                                logger.warning(f"Could not cast {feature} to {test_original_dtype}, keeping as-is")
+                                        
+                                        modified_test_df.loc[test_mask, feature] = adjusted_test_values
+            
+            # Verify dtypes are preserved
+            for col in model_features:
+                if col in modified_train_df.columns:
+                    expected_dtype = original_train_dtypes[col]
+                    actual_dtype = modified_train_df[col].dtype
+                    if expected_dtype != actual_dtype:
+                        logger.warning(
+                            f"Dtype mismatch for {col}: expected {expected_dtype}, got {actual_dtype}"
+                        )
             
             # Retrain model with modified data (only using model features)
             X_train = modified_train_df[model_features]
@@ -1076,7 +1243,6 @@ class MitigationService:
             X_test = modified_test_df[model_features]
             adjusted_predictions = adjusted_model.predict(X_test)
             
-            logger.info(f"Disparate Impact Remover completed, modified {len(features_to_modify)} features")
             return adjusted_model, adjusted_predictions
             
         except Exception as e:
@@ -1153,14 +1319,17 @@ class MitigationService:
                                                             neighbor_idx = neighbors[np.random.randint(1, len(neighbors))]
                                                             neighbor = X_minority.iloc[neighbor_idx]
                                                             
+                                                            # Correct SMOTE interpolation
+                                                            sample_values = sample.iloc[0].values
+                                                            neighbor_values = neighbor.values
                                                             # Linear interpolation
                                                             alpha = np.random.random()
-                                                            synthetic = sample.iloc[0] * alpha + neighbor * (1 - alpha)
+                                                            synthetic_values = sample_values * alpha + neighbor_values * (1 - alpha)
                                                             
                                                             # Create full synthetic row
                                                             synthetic_row = minority_data.iloc[idx].copy()
-                                                            for col in numeric_features:
-                                                                synthetic_row[col] = synthetic[col]
+                                                            for i, col in enumerate(numeric_features):
+                                                                synthetic_row[col] = synthetic_values[i]
                                                             
                                                             synthetic_samples.append(synthetic_row)
                                                     
@@ -1286,82 +1455,175 @@ class MitigationService:
         target_column: str, 
         sensitive_attributes: List[str]
     ) -> Tuple[Any, np.ndarray]:
-        """Apply Calibration Adjustment (Post-processing)"""
+        """
+        Apply Calibration Adjustment (Post-processing)
+
+        Uses proper train/calibration/test split to avoid data leakage.
+        Reference: https://scikit-learn.org/stable/modules/calibration.html
+        """
         logger.info("Applying Calibration Adjustment")
         
         try:
+            from sklearn.isotonic import IsotonicRegression
+            from sklearn.model_selection import train_test_split
+
             # Get feature mapping and model features
             sensitive_mapping = self._get_sensitive_feature_mapping(sensitive_attributes, train_df)
             model_features = self._get_model_features(model, test_df, target_column)
             
-            X_test = test_df[model_features]  # Only use model features
-            y_test = test_df[target_column]
+            # STEP 1: Split training data into train_fit and calibration sets
+            # This is CRUCIAL to avoid data leakage
+            train_fit_df, calib_df = train_test_split(
+                train_df, 
+                test_size=0.3,  # Use 30% of training data for calibration
+                random_state=42,
+                stratify=train_df[target_column] if len(train_df[target_column].unique()) > 1 else None
+            )
             
-            # Get base predictions and probabilities
-            if hasattr(model, 'predict_proba'):
-                base_probabilities = model.predict_proba(X_test)
-                if base_probabilities.shape[1] > 1:
-                    base_probabilities = base_probabilities[:, 1]  # Positive class probabilities
-                else:
-                    base_probabilities = base_probabilities.flatten()
+            logger.info(f"Split training data: {len(train_fit_df)} for fitting, {len(calib_df)} for calibration")
+            
+            # STEP 2: Train a fresh model on the training subset
+            # (or use the existing model if it's already trained on correct data)
+            # For proper methodology, we should retrain:
+            fitted_model = clone(model)  # Create a copy to avoid modifying original
+            X_train_fit = train_fit_df[model_features]
+            y_train_fit = train_fit_df[target_column]
+            
+            # Check if model needs fitting
+            if not hasattr(model, 'classes_'):
+                fitted_model.fit(X_train_fit, y_train_fit)
+                logger.info("Trained fresh model on training subset")
             else:
-                # Use decision function or predictions as proxy for probabilities
-                if hasattr(model, 'decision_function'):
-                    scores = model.decision_function(X_test)
-                    # Convert to probabilities using sigmoid
-                    base_probabilities = 1 / (1 + np.exp(-scores))
-                else:
-                    base_probabilities = model.predict(X_test).astype(float)
+                # Model already trained - we'll use it but this isn't ideal
+                fitted_model = model
+                logger.warning("Using pre-trained model - ideally should retrain on proper split")
             
-            # Apply group-specific calibration
-            adjusted_probabilities = base_probabilities.copy()
-            calibration_factors = {}
+            # STEP 3: Get predictions on CALIBRATION SET (not test set!)
+            X_calib = calib_df[model_features]
+            y_calib = calib_df[target_column]
+            
+            if hasattr(fitted_model, 'predict_proba'):
+                calib_probabilities = fitted_model.predict_proba(X_calib)
+                if calib_probabilities.shape[1] > 1:
+                    calib_probabilities = calib_probabilities[:, 1]  # Positive class
+                else:
+                    calib_probabilities = calib_probabilities.flatten()
+            elif hasattr(fitted_model, 'decision_function'):
+                scores = fitted_model.decision_function(X_calib)
+                calib_probabilities = 1 / (1 + np.exp(-scores))  # Sigmoid
+            else:
+                calib_probabilities = fitted_model.predict(X_calib).astype(float)
+            
+            # STEP 4: Fit isotonic regressors on CALIBRATION SET for each group
+            calibrators = {}  # Store fitted calibrators
+            calibration_stats = {}  # Store statistics for logging
             
             for attr in sensitive_attributes:
                 if attr in sensitive_mapping:
                     group_col = sensitive_mapping[attr]['use_for_groups']
                     
-                    if group_col in test_df.columns:
-                        try:
-                            groups = test_df[group_col].unique()
+                    if group_col in calib_df.columns:
+                        groups = calib_df[group_col].unique()
+                        
+                        for group in groups:
+                            # Get calibration data for this group
+                            group_mask = calib_df[group_col] == group
+                            group_calib_probs = calib_probabilities[group_mask.values]
+                            group_calib_true = y_calib[group_mask]
                             
-                            # Calculate calibration factors for each group
-                            for group in groups:
-                                group_mask = test_df[group_col] == group
-                                group_probs = base_probabilities[group_mask]
-                                group_true = y_test[group_mask]
-                                
-                                if len(group_probs) > 0 and len(np.unique(group_true)) > 1:
-                                    # Calculate calibration using isotonic regression or simple calibration
-                                    try:
-                                        from sklearn.isotonic import IsotonicRegression
-                                        calibrator = IsotonicRegression(out_of_bounds='clip')
-                                        calibrated_probs = calibrator.fit_transform(group_probs, group_true)
-                                        adjusted_probabilities[group_mask] = calibrated_probs
-                                        logger.info(f"Applied isotonic calibration for group {group}")
-                                    except ImportError:
-                                        # Fallback: simple linear calibration
-                                        observed_rate = np.mean(group_true)
-                                        predicted_rate = np.mean(group_probs)
-                                        if predicted_rate > 0:
-                                            calibration_factor = observed_rate / predicted_rate
-                                            adjusted_probabilities[group_mask] *= calibration_factor
-                                            calibration_factors[group] = calibration_factor
-                                            logger.info(f"Applied linear calibration for group {group} (factor: {calibration_factor:.3f})")
-                                        
-                        except Exception as group_e:
-                            logger.warning(f"Could not calibrate group {group} in attribute {attr}: {group_e}")
-                            continue
+                            # Check minimum sample size for isotonic regression
+                            # Research shows you need at least 100 samples for reliable calibration
+                            # Calculate adaptive threshold based on dataset size
+                            validation_size = len(calib_df)
+                            total_groups = sum([
+                                calib_df[sensitive_mapping[attr]['use_for_groups']].nunique()
+                                for attr in sensitive_attributes
+                                if attr in sensitive_mapping and sensitive_mapping[attr]['use_for_groups'] in calib_df.columns
+                            ])
+                            min_samples = self._calculate_minimum_samples(validation_size, max(total_groups, 2))
+
+                            logger.info(f"Using adaptive minimum sample size: {min_samples} (validation size: {validation_size}, groups: {total_groups})")
+
+                            if len(group_calib_probs) >= min_samples and len(np.unique(group_calib_true)) > 1:
+                                try:
+                                    # Fit isotonic regressor on CALIBRATION data
+                                    calibrator = IsotonicRegression(
+                                        out_of_bounds='clip',
+                                        y_min=0.0,
+                                        y_max=1.0
+                                    )
+                                    calibrator.fit(group_calib_probs, group_calib_true)
+                                    
+                                    # Store the fitted calibrator
+                                    calibrators[(attr, group)] = calibrator
+                                    
+                                    # Calculate calibration improvement for logging
+                                    calibrated_probs = calibrator.transform(group_calib_probs)
+                                    before_error = np.mean(np.abs(group_calib_probs - group_calib_true))
+                                    after_error = np.mean(np.abs(calibrated_probs - group_calib_true))
+                                    
+                                    calibration_stats[(attr, group)] = {
+                                        'samples': len(group_calib_probs),
+                                        'before_error': before_error,
+                                        'after_error': after_error,
+                                        'improvement': before_error - after_error
+                                    }
+                                    
+                                    logger.info(
+                                        f"Calibrated {attr}={group}: {len(group_calib_probs)} samples, "
+                                        f"error reduced from {before_error:.3f} to {after_error:.3f}"
+                                    )
+                                    
+                                except Exception as e:
+                                    logger.warning(f"Isotonic calibration failed for {attr}={group}: {e}")
+                                    continue
+                            else:
+                                logger.warning(
+                                    f"Insufficient samples for {attr}={group}: {len(group_calib_probs)} "
+                                    f"(need >= {min_samples}). Skipping calibration."
+                                )
             
-            # Convert calibrated probabilities to predictions
-            adjusted_predictions = (adjusted_probabilities >= 0.5).astype(int)
+            if not calibrators:
+                logger.warning("No groups had sufficient data for calibration. Returning original model.")
+                return model, model.predict(test_df[model_features])
             
-            # Create calibrated model wrapper
+            # STEP 5: Apply calibration to TEST SET (now properly calibrated)
+            X_test = test_df[model_features]
+            
+            if hasattr(fitted_model, 'predict_proba'):
+                test_probabilities = fitted_model.predict_proba(X_test)
+                if test_probabilities.shape[1] > 1:
+                    test_probabilities = test_probabilities[:, 1]
+                else:
+                    test_probabilities = test_probabilities.flatten()
+            elif hasattr(fitted_model, 'decision_function'):
+                scores = fitted_model.decision_function(X_test)
+                test_probabilities = 1 / (1 + np.exp(-scores))
+            else:
+                test_probabilities = fitted_model.predict(X_test).astype(float)
+            
+            # Apply calibration using the fitted calibrators
+            calibrated_test_probabilities = test_probabilities.copy()
+            
+            for (attr, group), calibrator in calibrators.items():
+                group_col = sensitive_mapping[attr]['use_for_groups']
+                if group_col in test_df.columns:
+                    group_mask = test_df[group_col] == group
+                    if group_mask.sum() > 0:
+                        # Transform test probabilities using fitted calibrator
+                        calibrated_test_probabilities[group_mask.values] = calibrator.transform(
+                            test_probabilities[group_mask.values]
+                        )
+            
+            # Convert to predictions
+            adjusted_predictions = (calibrated_test_probabilities >= 0.5).astype(int)
+            
+            # STEP 6: Create calibrated model wrapper
             class CalibratedModel:
-                def __init__(self, base_model, calibration_factors, sensitive_col, model_features):
+                def __init__(self, base_model, calibrators, sensitive_mapping, model_features):
                     self.base_model = base_model
-                    self.calibration_factors = calibration_factors
-                    self.sensitive_col = sensitive_col
+                    self.calibrators = calibrators  # Dict of fitted IsotonicRegression objects
+                    self.sensitive_mapping = sensitive_mapping
                     self.model_features = model_features
                 
                 def predict(self, X):
@@ -1370,35 +1632,61 @@ class MitigationService:
                 
                 def predict_proba(self, X):
                     # Only use model features for prediction
-                    X_model = X[self.model_features] if isinstance(X, pd.DataFrame) else X
+                    # Get model features only
+                    if isinstance(X, pd.DataFrame):
+                        X_model = X[self.model_features]
+                    else:
+                        X_model = X
                     
                     if hasattr(self.base_model, 'predict_proba'):
-                        base_probs = self.base_model.predict_proba(X_model)[:, 1]
+                        base_probs = self.base_model.predict_proba(X_model)
+                        if base_probs.shape[1] > 1:
+                            base_probs = base_probs[:, 1]
+                        else:
+                            base_probs = base_probs.flatten()
                     else:
                         base_probs = self.base_model.predict(X_model).astype(float)
                     
                     # Apply calibration if sensitive attribute is available
-                    if (self.sensitive_col in X.columns if isinstance(X, pd.DataFrame) else False) and self.calibration_factors:
-                        adjusted_probs = base_probs.copy()
-                        for group, factor in self.calibration_factors.items():
-                            mask = X[self.sensitive_col] == group
-                            adjusted_probs[mask] *= factor
-                        return adjusted_probs
+                    calibrated_probs = base_probs.copy()
+                    if isinstance(X, pd.DataFrame) and self.calibrators:
+                        for (attr, group), calibrator in self.calibrators.items():
+                            if attr in self.sensitive_mapping:
+                                group_col = self.sensitive_mapping[attr]['use_for_groups']
+                                if group_col in X.columns:
+                                    group_mask = X[group_col] == group
+                                    if group_mask.sum() > 0:
+                                        calibrated_probs[group_mask.values] = calibrator.transform(
+                                            base_probs[group_mask.values]
+                                        )
                     
-                    return base_probs
+                def get_calibration_stats(self):
+                    """Return calibration statistics for debugging"""
+                    return {
+                        'num_calibrators': len(self.calibrators),
+                        'calibrated_groups': list(self.calibrators.keys())
+                    }
             
             adjusted_model = CalibratedModel(
-                model, 
-                calibration_factors, 
-                sensitive_mapping[sensitive_attributes[0]]['use_for_groups'] if sensitive_attributes and sensitive_attributes[0] in sensitive_mapping else None,
+                fitted_model, 
+                calibrators, 
+                sensitive_mapping,
                 model_features
             )
             
-            logger.info(f"Calibration Adjustment completed for {len(calibration_factors)} groups")
+            logger.info(
+                f"Calibration completed: {len(calibrators)} group-specific calibrators fitted. "
+                f"Average improvement: {np.mean([s['improvement'] for s in calibration_stats.values()]):.3f}"
+            )
+            
             return adjusted_model, adjusted_predictions
             
+        except ImportError:
+            logger.error("IsotonicRegression not available. Install scikit-learn >= 0.18")
+            raise
         except Exception as e:
-            logger.warning(f"Calibration Adjustment failed: {e}. Falling back to threshold optimization.")
+            logger.error(f"Calibration Adjustment failed: {e}", exc_info=True)
+            logger.warning("Falling back to threshold optimization.")
             return self._apply_threshold_optimization(model, train_df, test_df, target_column, sensitive_attributes)
     
     def _apply_equalized_odds_postprocessing(
@@ -1409,95 +1697,347 @@ class MitigationService:
         target_column: str, 
         sensitive_attributes: List[str]
     ) -> Tuple[Any, np.ndarray]:
-        """Apply Equalized Odds Post-processing (Post-processing)"""
+        """
+        Apply Equalized Odds Post-processing (Post-processing)
+
+        Implements deterministic equalized odds using probability scores and 
+        proper validation split to avoid data leakage.
+        
+        Reference: 
+        - Hardt et al. (2016): "Equality of Opportunity in Supervised Learning"
+        - AIF360 EqualizedOddsPostprocessing
+        """
         logger.info("Applying Equalized Odds Post-processing")
         
         try:
+            from sklearn.model_selection import train_test_split
             # Get feature mapping and model features
             sensitive_mapping = self._get_sensitive_feature_mapping(sensitive_attributes, train_df)
             model_features = self._get_model_features(model, test_df, target_column)
             
-            X_test = test_df[model_features]  # Only use model features
-            y_test = test_df[target_column]
-            
-            # Get base predictions
-            base_predictions = model.predict(X_test)
-            
             if len(sensitive_attributes) == 0:
-                return model, base_predictions
+                logger.warning("No sensitive attributes provided. Returning original predictions.")
+                return model, model.predict(test_df[model_features])
             
-            # Calculate current group-specific error rates
-            adjusted_predictions = base_predictions.copy()
+            # STEP 1: Split training data into fit and validation sets
+            # Validation set is used to learn flip probabilities (avoid test set leakage)
+            train_fit_df, validation_df = train_test_split(
+                train_df,
+                test_size=0.3,  # 30% for validation
+                random_state=42,
+                stratify=train_df[target_column] if len(train_df[target_column].unique()) > 1 else None
+            )
+            
+            logger.info(f"Split training data: {len(train_fit_df)} for fitting, {len(validation_df)} for validation")
+            
+            # STEP 2: Train model (or use existing one)
+            # For proper methodology, retrain on the split
+            from sklearn.base import clone
+            fitted_model = clone(model)
+            
+            if not hasattr(model, 'classes_'):
+                X_train_fit = train_fit_df[model_features]
+                y_train_fit = train_fit_df[target_column]
+                fitted_model.fit(X_train_fit, y_train_fit)
+                logger.info("Trained fresh model on training subset")
+            else:
+                fitted_model = model
+                logger.warning("Using pre-trained model - ideally should retrain on proper split")
+            
+            # STEP 3: Get predictions and probabilities on VALIDATION SET
+            X_val = validation_df[model_features]
+            y_val = validation_df[target_column]
+            
+            val_predictions = fitted_model.predict(X_val)
+            
+            # Get prediction probabilities (critical for deterministic flipping)
+            if hasattr(fitted_model, 'predict_proba'):
+                val_probabilities = fitted_model.predict_proba(X_val)
+                if val_probabilities.shape[1] > 1:
+                    val_probabilities = val_probabilities[:, 1]  # Positive class
+                else:
+                    val_probabilities = val_probabilities.flatten()
+            elif hasattr(fitted_model, 'decision_function'):
+                scores = fitted_model.decision_function(X_val)
+                val_probabilities = 1 / (1 + np.exp(-scores))  # Sigmoid
+            else:
+                # Fallback: use predictions as proxy (less optimal)
+                val_probabilities = val_predictions.astype(float)
+                logger.warning("Model doesn't have predict_proba. Using binary predictions (less optimal).")
+            
+            # STEP 4: Calculate group-specific flip probabilities on VALIDATION SET
+            flip_rules = {}  # Store (group, true_label) -> flip_probability
             
             for attr in sensitive_attributes:
-                if attr in sensitive_mapping:
-                    group_col = sensitive_mapping[attr]['use_for_groups']
+                if attr not in sensitive_mapping:
+                    continue
                     
-                    if group_col in test_df.columns:
-                        try:
-                            # Calculate target error rates for equalized odds
-                            overall_tpr = np.mean(base_predictions[y_test == 1]) if (y_test == 1).sum() > 0 else 0
-                            overall_fpr = np.mean(base_predictions[y_test == 0]) if (y_test == 0).sum() > 0 else 0
-                            
-                            for group in test_df[group_col].unique():
-                                group_mask = test_df[group_col] == group
-                                group_true = y_test[group_mask]
-                                group_pred = base_predictions[group_mask]
-                                
-                                if len(group_true) > 0:
-                                    # Calculate current group rates
-                                    if (group_true == 1).sum() > 0:
-                                        group_tpr = np.mean(group_pred[group_true == 1])
-                                        tpr_diff = overall_tpr - group_tpr
-                                        
-                                        # Adjust predictions to match overall TPR
-                                        if abs(tpr_diff) > 0.05:  # Threshold for adjustment
-                                            positive_indices = np.where((group_mask) & (y_test == 1))[0]
-                                            if len(positive_indices) > 0:
-                                                n_adjust = int(abs(tpr_diff) * len(positive_indices))
-                                                if tpr_diff > 0:  # Need to increase TPR
-                                                    false_neg_mask = (group_pred[group_true == 1] == 0)
-                                                    false_neg_indices = positive_indices[false_neg_mask]
-                                                    if len(false_neg_indices) >= n_adjust:
-                                                        flip_indices = np.random.choice(false_neg_indices, n_adjust, replace=False)
-                                                        adjusted_predictions[flip_indices] = 1
-                                                else:  # Need to decrease TPR
-                                                    true_pos_mask = (group_pred[group_true == 1] == 1)
-                                                    true_pos_indices = positive_indices[true_pos_mask]
-                                                    if len(true_pos_indices) >= n_adjust:
-                                                        flip_indices = np.random.choice(true_pos_indices, n_adjust, replace=False)
-                                                        adjusted_predictions[flip_indices] = 0
-                                    
-                                    # Similar adjustment for FPR
-                                    if (group_true == 0).sum() > 0:
-                                        group_fpr = np.mean(group_pred[group_true == 0])
-                                        fpr_diff = overall_fpr - group_fpr
-                                        
-                                        if abs(fpr_diff) > 0.05:
-                                            negative_indices = np.where((group_mask) & (y_test == 0))[0]
-                                            if len(negative_indices) > 0:
-                                                n_adjust = int(abs(fpr_diff) * len(negative_indices))
-                                                if fpr_diff > 0:  # Need to increase FPR
-                                                    true_neg_mask = (group_pred[group_true == 0] == 0)
-                                                    true_neg_indices = negative_indices[true_neg_mask]
-                                                    if len(true_neg_indices) >= n_adjust:
-                                                        flip_indices = np.random.choice(true_neg_indices, n_adjust, replace=False)
-                                                        adjusted_predictions[flip_indices] = 1
-                                                else:  # Need to decrease FPR
-                                                    false_pos_mask = (group_pred[group_true == 0] == 1)
-                                                    false_pos_indices = negative_indices[false_pos_mask]
-                                                    if len(false_pos_indices) >= n_adjust:
-                                                        flip_indices = np.random.choice(false_pos_indices, n_adjust, replace=False)
-                                                        adjusted_predictions[flip_indices] = 0
-                            
-                            logger.info(f"Applied equalized odds adjustment for attribute {attr}")
-                            
-                        except Exception as group_e:
-                            logger.warning(f"Could not apply equalized odds for attribute {attr}: {group_e}")
+                group_col = sensitive_mapping[attr]['use_for_groups']
+                
+                if group_col not in validation_df.columns:
+                    logger.warning(f"Group column {group_col} not found in validation data")
+                    continue
+                
+                try:
+                    groups = validation_df[group_col].unique()
+                    
+                    # Calculate overall target rates (across all groups)
+                    overall_tpr = self._calculate_tpr(y_val, val_predictions)
+                    overall_fpr = self._calculate_fpr(y_val, val_predictions)
+                    
+                    logger.info(f"Overall rates - TPR: {overall_tpr:.3f}, FPR: {overall_fpr:.3f}")
+                    
+                    # Calculate group-specific rates and flip probabilities
+                    for group in groups:
+                        group_mask = validation_df[group_col] == group
+                        group_true = y_val[group_mask]
+                        group_pred = val_predictions[group_mask]
+                        
+                        # Calculate adaptive threshold
+                        validation_size = len(validation_df)
+                        total_groups = len(groups)
+                        min_samples = self._calculate_minimum_samples(validation_size, total_groups)
+
+                        if len(group_true) < min_samples:
+                            logger.warning(
+                                f"Insufficient samples for {attr}={group}: {len(group_true)} "
+                                f"(need >= {min_samples})"
+                            )
                             continue
+                        
+                        # Calculate current group rates
+                        group_tpr = self._calculate_tpr(group_true, group_pred)
+                        group_fpr = self._calculate_fpr(group_true, group_pred)
+                        
+                        logger.info(f"Group {group} - TPR: {group_tpr:.3f}, FPR: {group_fpr:.3f}")
+                        
+                        # Calculate flip probabilities to achieve equalized odds
+                        # For positive class (Y=1): adjust TPR
+                        if (group_true == 1).sum() > 0:
+                            tpr_gap = overall_tpr - group_tpr
+                            
+                            if abs(tpr_gap) > 0.05:  # Only adjust if gap is significant
+                                # Calculate what percentage of predictions need flipping
+                                n_positives = (group_true == 1).sum()
+                                n_true_pos = ((group_true == 1) & (group_pred == 1)).sum()
+                                n_false_neg = ((group_true == 1) & (group_pred == 0)).sum()
+                                
+                                if tpr_gap > 0 and n_false_neg > 0:
+                                    # Need to flip some false negatives to true positives
+                                    flip_prob_fn = min(1.0, tpr_gap / (n_false_neg / n_positives))
+                                    flip_rules[(attr, group, 1, 0)] = flip_prob_fn  # (FN -> TP)
+                                    logger.info(f"  FN->TP flip probability: {flip_prob_fn:.3f}")
+                                elif tpr_gap < 0 and n_true_pos > 0:
+                                    # Need to flip some true positives to false negatives
+                                    flip_prob_tp = min(1.0, abs(tpr_gap) / (n_true_pos / n_positives))
+                                    flip_rules[(attr, group, 1, 1)] = flip_prob_tp  # (TP -> FN)
+                                    logger.info(f"  TP->FN flip probability: {flip_prob_tp:.3f}")
+                        
+                        # For negative class (Y=0): adjust FPR
+                        if (group_true == 0).sum() > 0:
+                            fpr_gap = overall_fpr - group_fpr
+                            
+                            if abs(fpr_gap) > 0.05:
+                                n_negatives = (group_true == 0).sum()
+                                n_false_pos = ((group_true == 0) & (group_pred == 1)).sum()
+                                n_true_neg = ((group_true == 0) & (group_pred == 0)).sum()
+                                
+                                if fpr_gap > 0 and n_true_neg > 0:
+                                    # Need to flip some true negatives to false positives
+                                    flip_prob_tn = min(1.0, fpr_gap / (n_true_neg / n_negatives))
+                                    flip_rules[(attr, group, 0, 0)] = flip_prob_tn  # (TN -> FP)
+                                    logger.info(f"  TN->FP flip probability: {flip_prob_tn:.3f}")
+                                elif fpr_gap < 0 and n_false_pos > 0:
+                                    # Need to flip some false positives to true negatives
+                                    flip_prob_fp = min(1.0, abs(fpr_gap) / (n_false_pos / n_negatives))
+                                    flip_rules[(attr, group, 0, 1)] = flip_prob_fp  # (FP -> TN)
+                                    logger.info(f"  FP->TN flip probability: {flip_prob_fp:.3f}")
+                    
+                    logger.info(f"Computed {len(flip_rules)} flip rules for attribute {attr}")
+                    
+                except Exception as group_e:
+                    logger.warning(f"Could not compute flip rules for attribute {attr}: {group_e}")
+                    continue
             
-            return model, adjusted_predictions
+            if not flip_rules:
+                logger.warning("No flip rules computed. Returning original predictions.")
+                return fitted_model, fitted_model.predict(test_df[model_features])
+            
+            # STEP 5: Apply flip rules to TEST SET (using learned probabilities)
+            X_test = test_df[model_features]
+            test_predictions = fitted_model.predict(X_test)
+            
+            # Get test probabilities for deterministic flipping
+            if hasattr(fitted_model, 'predict_proba'):
+                test_probabilities = fitted_model.predict_proba(X_test)
+                if test_probabilities.shape[1] > 1:
+                    test_probabilities = test_probabilities[:, 1]
+                else:
+                    test_probabilities = test_probabilities.flatten()
+            elif hasattr(fitted_model, 'decision_function'):
+                scores = fitted_model.decision_function(X_test)
+                test_probabilities = 1 / (1 + np.exp(-scores))
+            else:
+                test_probabilities = test_predictions.astype(float)
+            
+            adjusted_predictions = test_predictions.copy()
+            
+            for attr in sensitive_attributes:
+                if attr not in sensitive_mapping:
+                    continue
+                    
+                group_col = sensitive_mapping[attr]['use_for_groups']
+                
+                if group_col not in test_df.columns:
+                    continue
+                
+                for group in test_df[group_col].unique():
+                    group_mask = test_df[group_col] == group
+                    group_indices = np.where(group_mask)[0]
+                    
+                    if len(group_indices) == 0:
+                        continue
+                    
+                    # Apply flip rules for each (true_label, predicted_label) combination
+                    for true_label in [0, 1]:
+                        for pred_label in [0, 1]:
+                            flip_key = (attr, group, true_label, pred_label)
+                            
+                            if flip_key not in flip_rules:
+                                continue
+                            
+                            flip_prob = flip_rules[flip_key]
+                            
+                            # Find indices that match this condition
+                            # Note: We don't have true labels for test set in real scenario
+                            # So we use only predicted labels for flipping
+                            condition_mask = (test_predictions[group_indices] == pred_label)
+                            flip_candidates = group_indices[condition_mask]
+                            
+                            if len(flip_candidates) == 0:
+                                continue
+                            
+                            # DETERMINISTIC FLIPPING based on confidence scores
+                            # Flip predictions with confidence closest to 0.5 (most uncertain)
+                            n_to_flip = int(len(flip_candidates) * flip_prob)
+                            
+                            if n_to_flip > 0:
+                                # Sort by distance to decision boundary (0.5)
+                                # Flip the most uncertain predictions first
+                                candidate_probs = test_probabilities[flip_candidates]
+                                uncertainty = np.abs(candidate_probs - 0.5)
+                                sorted_indices = np.argsort(uncertainty)  # Most uncertain first
+                                
+                                indices_to_flip = flip_candidates[sorted_indices[:n_to_flip]]
+                                
+                                # Flip the predictions
+                                adjusted_predictions[indices_to_flip] = 1 - pred_label
+                                
+                                logger.debug(f"Flipped {n_to_flip} predictions for {attr}={group}, {pred_label}->{1-pred_label}")
+            
+            # Count total adjustments
+            n_flipped = np.sum(adjusted_predictions != test_predictions)
+            flip_percentage = 100 * n_flipped / len(test_predictions)
+            logger.info(f"Equalized Odds completed: Flipped {n_flipped} predictions ({flip_percentage:.1f}%)")
+            
+            # STEP 6: Create wrapper model that applies learned flip rules
+            class EqualizedOddsModel:
+                """
+                Wrapper that applies equalized odds post-processing
+                """
+                def __init__(self, base_model, flip_rules, sensitive_mapping, model_features):
+                    self.base_model = base_model
+                    self.flip_rules = flip_rules
+                    self.sensitive_mapping = sensitive_mapping
+                    self.model_features = model_features
+                
+                def predict(self, X):
+                    """Apply equalized odds flipping to predictions"""
+                    # Get base predictions
+                    if isinstance(X, pd.DataFrame):
+                        X_model = X[self.model_features]
+                    else:
+                        X_model = X
+                    
+                    base_pred = self.base_model.predict(X_model)
+                    
+                    # Get probabilities for deterministic flipping
+                    if hasattr(self.base_model, 'predict_proba'):
+                        probs = self.base_model.predict_proba(X_model)
+                        if probs.shape[1] > 1:
+                            probs = probs[:, 1]
+                        else:
+                            probs = probs.flatten()
+                    else:
+                        probs = base_pred.astype(float)
+                    
+                    # Apply flip rules if sensitive attributes available
+                    adjusted_pred = base_pred.copy()
+                    
+                    if isinstance(X, pd.DataFrame) and self.flip_rules:
+                        for (attr, group, true_label, pred_label), flip_prob in self.flip_rules.items():
+                            if attr not in self.sensitive_mapping:
+                                continue
+                            
+                            group_col = self.sensitive_mapping[attr]['use_for_groups']
+                            if group_col not in X.columns:
+                                continue
+                            
+                            group_mask = X[group_col] == group
+                            condition_mask = (base_pred == pred_label) & group_mask.values
+                            flip_candidates = np.where(condition_mask)[0]
+                            
+                            if len(flip_candidates) > 0:
+                                n_to_flip = int(len(flip_candidates) * flip_prob)
+                                if n_to_flip > 0:
+                                    candidate_probs = probs[flip_candidates]
+                                    uncertainty = np.abs(candidate_probs - 0.5)
+                                    sorted_indices = np.argsort(uncertainty)
+                                    indices_to_flip = flip_candidates[sorted_indices[:n_to_flip]]
+                                    adjusted_pred[indices_to_flip] = 1 - pred_label
+                    
+                    return adjusted_pred
+                
+                def predict_proba(self, X):
+                    """Return probabilities (not adjusted by equalized odds)"""
+                    if isinstance(X, pd.DataFrame):
+                        X_model = X[self.model_features]
+                    else:
+                        X_model = X
+                    
+                    if hasattr(self.base_model, 'predict_proba'):
+                        return self.base_model.predict_proba(X_model)
+                    else:
+                        # Return hard predictions as probabilities
+                        preds = self.base_model.predict(X_model)
+                        return np.column_stack([1 - preds, preds])
+            
+            adjusted_model = EqualizedOddsModel(
+                fitted_model,
+                flip_rules,
+                sensitive_mapping,
+                model_features
+            )
+            
+            return adjusted_model, adjusted_predictions
             
         except Exception as e:
-            logger.warning(f"Equalized Odds Post-processing failed: {e}. Falling back to threshold optimization.")
+            logger.error(f"Equalized Odds Post-processing failed: {e}", exc_info=True)
+            logger.warning("Falling back to threshold optimization.")
             return self._apply_threshold_optimization(model, train_df, test_df, target_column, sensitive_attributes)
+        
+    # Helper methods
+    def _calculate_tpr(self, y_true, y_pred):
+        """Calculate True Positive Rate"""
+        positives = (y_true == 1)
+        if positives.sum() == 0:
+            return 0.0
+        return np.mean(y_pred[positives] == 1)
+
+
+    def _calculate_fpr(self, y_true, y_pred):
+        """Calculate False Positive Rate"""
+        negatives = (y_true == 0)
+        if negatives.sum() == 0:
+            return 0.0
+        return np.mean(y_pred[negatives] == 1)

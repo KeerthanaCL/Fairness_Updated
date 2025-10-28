@@ -27,7 +27,7 @@ Base = declarative_base()
 metadata = MetaData()
 
 
-async def init_db():
+def init_db():
     """Initialize database tables"""
     Base.metadata.create_all(bind=engine)
 
